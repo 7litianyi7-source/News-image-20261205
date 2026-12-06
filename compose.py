@@ -1,37 +1,53 @@
 #!/usr/bin/env python3
-"""Compose the final 1024x1024 entry image (asset.png) from collage.webp.
+"""Compose asset.png, the 1024x1024 entry image, from the panel artwork.
 
-Layout:
-  - Top masthead band (~140 px), dark navy, with the title and date.
-  - Below it, the six-panel collage cropped to fill 1024x884.
-  - Each panel gets a semi-transparent black caption bar at its bottom
-    with a white bold English headline.
-Output is written to asset.png next to this script and kept <= 1 MiB.
+Pipeline (requires Pillow; this is a build-time tool, not the entry
+program -- the submitted program is main.py):
+
+  1. Start from a dark-navy 1024x1024 canvas.
+  2. Draw a masthead in the top 140 px: the title "THE WORLD IN A DAY"
+     centred in large bold type, the date line under it, and a thin red
+     accent rule along the masthead's bottom edge.
+  3. Take the six-panel artwork in collage.webp (a 2-column x 3-row grid),
+     scale it to the full 1024 px width and centre-crop it vertically to
+     the 884 px left under the masthead, then paste it in.
+  4. For each panel, lay a semi-transparent black caption bar across its
+     bottom edge and set the panel's headline in white bold type,
+     wrapping to at most two lines and shrinking the font until it fits.
+  5. Save as asset.png, keeping the file at or under 1 MiB (falling back
+     to palette quantisation if the plain PNG is too large).
+
+Run `python3 compose.py` in this directory to rebuild asset.png; then run
+`python3 gen_asset_data.py` to refresh the base64 copy main.py ships.
 """
 
 import os
-import textwrap
 
 from PIL import Image, ImageDraw, ImageFont
 
 HERE = os.path.dirname(os.path.abspath(__file__))
-SRC = os.path.join(HERE, "collage.webp")
-OUT = os.path.join(HERE, "asset.png")
+ARTWORK = os.path.join(HERE, "collage.webp")
+TARGET = os.path.join(HERE, "asset.png")
 
-W = 1024
-H = 1024
-MASTHEAD_H = 140
-ACCENT_H = 5
-AREA_H = H - MASTHEAD_H  # 884
+SIZE = 1024            # the entry image is square: SIZE x SIZE
+HEADER_H = 140         # masthead band height in px
+RULE_H = 5             # red accent rule thickness in px
+BODY_H = SIZE - HEADER_H
 
-FONT_PATH = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
+COLS, ROWS = 2, 3      # panel grid inside the artwork
+
+FONT_FILE = "/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf"
 
 NAVY = (13, 17, 27)
-ACCENT = (176, 36, 50)
+RED = (176, 36, 50)
 WHITE = (255, 255, 255)
-SUBTITLE = (198, 204, 216)
+PALE = (198, 204, 216)
+BAR_FILL = (0, 0, 0, 168)   # caption bar: black at ~66% opacity
 
-HEADLINES = [
+TITLE = "THE WORLD IN A DAY"
+DATE_LINE = "Saturday, 5 December 2026"
+
+CAPTIONS = [
     "UKRAINE \u2014 Russia's Night Barrage: 123 Drones, 25 Missiles",
     "CHINA \u2014 Fujian Tunnel Fire Kills 26",
     "PAKISTAN \u2014 Mine Siege Ends, Hostages Freed",
@@ -40,109 +56,126 @@ HEADLINES = [
     "HORMUZ \u2014 F-16 Crashes, Pilot Rescued",
 ]
 
-MAX_BYTES = 1024 * 1024  # 1 MiB
+LIMIT = 1024 * 1024    # 1 MiB size cap for the finished image
 
 
-def fit_font(draw, text, max_width, start_size, min_size=20):
-    """Largest bold font (<= start_size) whose text fits on one line."""
-    size = start_size
-    while size > min_size:
-        font = ImageFont.truetype(FONT_PATH, size)
-        if draw.textlength(text, font=font) <= max_width:
-            return font
+def font_at(size):
+    return ImageFont.truetype(FONT_FILE, size)
+
+
+def shrink_to_fit(draw, text, width, start, floor=20):
+    """Largest font size in [floor, start] whose text fits `width`."""
+    size = start
+    while size > floor and draw.textlength(text, font=font_at(size)) > width:
         size -= 2
-    return ImageFont.truetype(FONT_PATH, min_size)
+    return font_at(size)
 
 
-def wrap_headline(draw, text, max_width, start_size=29):
-    """Wrap a headline into at most 2 lines, shrinking the font if needed."""
-    size = start_size
-    while size >= 20:
-        font = ImageFont.truetype(FONT_PATH, size)
-        words = text.split()
-        lines, cur = [], ""
+def wrap_caption(draw, text, width, start=29, floor=20):
+    """Greedy word-wrap of `text` into at most two lines.
+
+    Tries the starting size first and steps the font down until the wrap
+    needs no more than two lines. Returns (font, lines).
+    """
+    words = text.split()
+    size = start
+    while True:
+        font = font_at(size)
+        lines, current = [], ""
         for word in words:
-            trial = (cur + " " + word).strip()
-            if draw.textlength(trial, font=font) <= max_width:
-                cur = trial
+            candidate = (current + " " + word).strip()
+            if current and draw.textlength(candidate, font=font) > width:
+                lines.append(current)
+                current = word
             else:
-                if cur:
-                    lines.append(cur)
-                cur = word
-        if cur:
-            lines.append(cur)
-        if len(lines) <= 2:
+                current = candidate
+        if current:
+            lines.append(current)
+        if len(lines) <= 2 or size <= floor:
             return font, lines
         size -= 1
-    return ImageFont.truetype(FONT_PATH, 20), lines
+
+
+def draw_masthead(canvas):
+    draw = ImageDraw.Draw(canvas)
+    title_font = shrink_to_fit(draw, TITLE, SIZE - 80, 64)
+    title_w = draw.textlength(TITLE, font=title_font)
+    draw.text(((SIZE - title_w) / 2, 16), TITLE, font=title_font, fill=WHITE)
+
+    date_font = font_at(29)
+    date_w = draw.textlength(DATE_LINE, font=date_font)
+    draw.text(((SIZE - date_w) / 2, 92), DATE_LINE, font=date_font, fill=PALE)
+
+    draw.rectangle([0, HEADER_H - RULE_H, SIZE, HEADER_H], fill=RED)
+
+
+def place_artwork(canvas):
+    """Scale the collage to full width, centre-crop it, paste it in.
+
+    Returns the panel row boundaries (top edges plus the bottom edge) in
+    pasted-image coordinates, derived from the scaled-but-uncropped
+    geometry so the caption bars land on the true panel edges.
+    """
+    art = Image.open(ARTWORK).convert("RGB")
+    scaled_h = round(art.height * SIZE / art.width)
+    art = art.resize((SIZE, scaled_h), Image.LANCZOS)
+    top = (scaled_h - BODY_H) // 2
+    canvas.paste(art.crop((0, top, SIZE, top + BODY_H)), (0, HEADER_H))
+
+    edges = []
+    for i in range(ROWS + 1):
+        y = i * scaled_h / ROWS - top
+        edges.append(min(max(y, 0), BODY_H))
+    return edges
+
+
+def draw_captions(canvas, row_edges):
+    """Paint the caption bars on an overlay, then the headline text."""
+    col_edges = [0, SIZE // COLS, SIZE]
+    overlay = Image.new("RGBA", (SIZE, SIZE), (0, 0, 0, 0))
+    painter = ImageDraw.Draw(overlay)
+    pending = []  # (x, y, line, font) to draw after compositing
+
+    probe = ImageDraw.Draw(canvas)  # measuring only; nothing is drawn on it
+    for index, caption in enumerate(CAPTIONS):
+        row, col = divmod(index, COLS)
+        left, right = col_edges[col], col_edges[col + 1]
+        bottom = HEADER_H + row_edges[row + 1]
+        pad = 14
+        font, lines = wrap_caption(probe, caption, (right - left) - 2 * pad)
+        step = font.size + 7
+        bar_h = step * len(lines) + 16
+        painter.rectangle([left, bottom - bar_h, right, bottom], fill=BAR_FILL)
+        y = bottom - bar_h + 8
+        for line in lines:
+            pending.append((left + pad, y, line, font))
+            y += step
+
+    merged = Image.alpha_composite(canvas.convert("RGBA"), overlay)
+    draw = ImageDraw.Draw(merged)
+    for x, y, line, font in pending:
+        draw.text((x, y), line, font=font, fill=WHITE)
+    return merged.convert("RGB")
+
+
+def save_within_cap(image):
+    image.save(TARGET, optimize=True)
+    if os.path.getsize(TARGET) <= LIMIT:
+        return
+    for colours in (256, 192, 128):
+        image.quantize(colors=colours, method=Image.MEDIANCUT).save(
+            TARGET, optimize=True)
+        if os.path.getsize(TARGET) <= LIMIT:
+            return
 
 
 def main():
-    canvas = Image.new("RGB", (W, H), NAVY)
-    draw = ImageDraw.Draw(canvas)
-
-    # --- masthead ------------------------------------------------------
-    title = "THE WORLD IN A DAY"
-    title_font = fit_font(draw, title, W - 80, 64)
-    tw = draw.textlength(title, font=title_font)
-    draw.text(((W - tw) / 2, 16), title, font=title_font, fill=WHITE)
-
-    subtitle = "Saturday, 5 December 2026"
-    sub_font = ImageFont.truetype(FONT_PATH, 29)
-    sw = draw.textlength(subtitle, font=sub_font)
-    draw.text(((W - sw) / 2, 92), subtitle, font=sub_font, fill=SUBTITLE)
-
-    draw.rectangle([0, MASTHEAD_H - ACCENT_H, W, MASTHEAD_H], fill=ACCENT)
-
-    # --- collage, cropped to fill 1024 x 884 ---------------------------
-    collage = Image.open(SRC).convert("RGB")
-    scale = W / collage.width
-    scaled_h = round(collage.height * scale)
-    collage = collage.resize((W, scaled_h), Image.LANCZOS)
-    crop_top = (scaled_h - AREA_H) // 2
-    collage = collage.crop((0, crop_top, W, crop_top + AREA_H))
-    canvas.paste(collage, (0, MASTHEAD_H))
-
-    # Panel boundaries inside the pasted collage area: the source grid is
-    # 2 cols x 3 rows of equal cells in the *scaled* (pre-crop) image.
-    col_bounds = [0, W // 2, W]
-    row_bounds = []
-    for i in range(4):
-        y = i * scaled_h / 3 - crop_top
-        row_bounds.append(min(max(y, 0), AREA_H))
-
-    # --- caption bars ----------------------------------------------------
-    overlay = Image.new("RGBA", (W, H), (0, 0, 0, 0))
-    odraw = ImageDraw.Draw(overlay)
-    texts = []  # (x, y, line, font)
-    for idx, headline in enumerate(HEADLINES):
-        r, c = divmod(idx, 2)
-        x0, x1 = col_bounds[c], col_bounds[c + 1]
-        y1 = MASTHEAD_H + row_bounds[r + 1]
-        pad = 14
-        font, lines = wrap_headline(draw, headline, (x1 - x0) - 2 * pad)
-        line_h = font.size + 7
-        bar_h = line_h * len(lines) + 16
-        odraw.rectangle([x0, y1 - bar_h, x1, y1], fill=(0, 0, 0, 168))
-        ty = y1 - bar_h + 8
-        for line in lines:
-            texts.append((x0 + pad, ty, line, font))
-            ty += line_h
-    canvas = Image.alpha_composite(canvas.convert("RGBA"), overlay)
-    draw = ImageDraw.Draw(canvas)
-    for x, y, line, font in texts:
-        draw.text((x, y), line, font=font, fill=WHITE)
-
-    # --- save, enforcing the 1 MiB cap -----------------------------------
-    final = canvas.convert("RGB")
-    final.save(OUT, optimize=True)
-    if os.path.getsize(OUT) > MAX_BYTES:
-        for colors in (256, 192, 128):
-            q = final.quantize(colors=colors, method=Image.MEDIANCUT)
-            q.save(OUT, optimize=True)
-            if os.path.getsize(OUT) <= MAX_BYTES:
-                break
-    print("wrote", OUT, os.path.getsize(OUT), "bytes")
+    canvas = Image.new("RGB", (SIZE, SIZE), NAVY)
+    draw_masthead(canvas)
+    row_edges = place_artwork(canvas)
+    finished = draw_captions(canvas, row_edges)
+    save_within_cap(finished)
+    print("wrote", TARGET, os.path.getsize(TARGET), "bytes")
 
 
 if __name__ == "__main__":
